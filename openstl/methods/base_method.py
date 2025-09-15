@@ -149,7 +149,7 @@ class Base_method(object):
         return results_all
 
     def _nondist_forward_collect(self, data_loader, length=None, gather_data=False):
-        """Forward and collect predictios.
+        """Forward and collect predictions with batch-wise metric calculation.
 
         Args:
             data_loader: dataloader of evaluation.
@@ -157,15 +157,30 @@ class Base_method(object):
             gather_data (bool): Whether to gather raw predictions and inputs.
 
         Returns:
-            results_all (dict(np.ndarray)): The concatenated outputs.
+            results_all (dict): The concatenated outputs with metrics.
         """
-        # preparation
         results = []
         prog_bar = ProgressBar(len(data_loader))
         length = len(data_loader.dataset) if length is None else length
-        eval_res = []
 
+        # Initialize lists to store batch results
+        all_preds = []
+        all_trues = []
+        all_masks = []
+        all_inputs = []
+        all_pinball_losses = []
+        all_mis_losses = []
+        all_coverages = []
+        all_mils = []
+        all_maes = []
+        all_mses = []
+        all_mse_tvs = []
+        single_pinball_loss = []
+        single_mis_loss = []
+        all_empirical_coverages = []
         for i, (batch_x, batch_y, batch_masks, batch_quantiles) in enumerate(data_loader):
+            # if i == 50:
+            #     break
             pred_y = torch.empty((batch_y.shape[0], len(data_loader.dataset.quantiles), batch_y.shape[1], batch_y.shape[2], batch_y.shape[3], batch_y.shape[4]))
             num_quantiles = len(data_loader.dataset.quantiles)
             with torch.no_grad():
@@ -189,103 +204,135 @@ class Base_method(object):
                     pred_y[:, j:j+1, ...] = interval_pred[:, 0:1, ...]  # Lower bound
                     pred_y[:, upper_idx:upper_idx+1, ...] = interval_pred[:, 2:3, ...]
                 pred_y[:, num_quantiles//2:(num_quantiles//2)+1, ...] = interval_pred[:, 1:2, ...]
-            # # combine the 3 predictions at a new dimension at axis 1
 
-                #pred_y = torch.cat((pred_y_90, pred_y_60, pred_y_50), dim=1)
+                # Process predictions for current batch
+                batch_preds = pred_y[:,:,:,:,:,:].cpu()
+                batch_trues = batch_y[:,:,:,:,:].cpu()
+                batch_masks = batch_masks.cpu()
+
+                batch_preds = batch_preds * batch_masks.unsqueeze(1)
+                # Store raw data
+                all_preds.append(batch_preds)
+                all_trues.append(batch_trues)
+                all_masks.append(batch_masks)
+                all_inputs.append(batch_x.cpu())
+
+                # Calculate batch metrics
+                #batch_quantiles_cpu = batch_quantiles.cpu()
+
+                batch_quantiles_cpu = torch.tensor(data_loader.dataset.quantiles, dtype=torch.float).repeat(batch_masks.shape[0], 1)
+                # Pinball and MIS losses
+                pinball_loss, pinball_losses = self.val_criterion(
+                    batch_preds, batch_trues, batch_masks,
+                    batch_quantiles_cpu, train_run=False, loss_type='quantile'
+                )
+                mis_loss, mis_losses = self.val_criterion(
+                    batch_preds, batch_trues, batch_masks,
+                    batch_quantiles_cpu, train_run=False, loss_type='mis'
+                )
+                single_pinball_loss.append(pinball_loss)
+                single_mis_loss.append(mis_loss)
+                all_pinball_losses.append(pinball_losses)
+                all_mis_losses.append(mis_losses)
+                # Calculate middle predictions for MAE/MSE
+                middle_index = batch_quantiles.shape[1] // 2
+                middle_preds = batch_preds[:, middle_index]
+
+                # Calculate total variation
+                total_var_preds = torch.abs(batch_preds[:,middle_index,1:,:,:,:] -
+                                        batch_preds[:,middle_index,:-1,:,:,:])
+                total_var_trues = torch.abs(batch_trues[:,1:,:,:,:] -
+                                        batch_trues[:,:-1,:,:,:])
+
+                # Sum over time dimension
+                total_var_preds = total_var_preds.sum(dim=1)
+                total_var_trues = total_var_trues.sum(dim=1)
+
+                # Calculate metrics
+                batch_mse_tv = MSE(total_var_preds.numpy(), total_var_trues.numpy())
+                batch_mae = MAE(middle_preds.squeeze().numpy(), batch_trues.squeeze().numpy())
+                batch_mse = MSE(middle_preds.squeeze().numpy(), batch_trues.squeeze().numpy())
+
+                all_mse_tvs.append(batch_mse_tv)
+                all_maes.append(batch_mae)
+                all_mses.append(batch_mse)
+
+                # Calculate coverage and MIL for each quantile pair
+                batch_coverages = []
+                batch_mils = []
+                empirical_coverages_dict = {}
+                num_quantiles = len(data_loader.dataset.quantiles)
+
+                for j in range(num_quantiles // 2):
+                    lo_idx = j
+                    hi_idx = num_quantiles - 1 - j
+                    coverage, mil = eval_quantiles(
+                        batch_preds[:, lo_idx],
+                        batch_preds[:, hi_idx],
+                        batch_trues,
+                        batch_masks,
+                        time_step=batch_trues.shape[1]
+                    )
+                    alpha = 1.0 - (batch_quantiles[0, hi_idx] - batch_quantiles[0, lo_idx]).item()
+                    batch_coverages.append(coverage)
+                    batch_mils.append(mil)
+
+                    closest_target_alpha = min(self.target_alphas, key=lambda k: abs(k - alpha))
+                    empirical_coverages_dict[closest_target_alpha] = coverage.item()
 
 
+                all_coverages.append(batch_coverages)
+                all_mils.append(batch_mils)
+                all_empirical_coverages.append(empirical_coverages_dict)
 
+                if not gather_data:
+                    # Calculate training metrics if not in gather_data mode
+                    eval_res = {}
+                    eval_res['train_loss'], eval_res['total_loss'], eval_res['mse'], \
+                    eval_res['div'], eval_res['div_std'], eval_res['std'], \
+                    eval_res['sum'] = self.criterion(pred_y, batch_y)
 
-            if gather_data:  # return raw datas
-                results.append(dict(zip(['inputs', 'preds', 'trues', 'masks'],
-                                        [batch_x[:,:,:,:,:].cpu().numpy(),
-                                    pred_y[:,:,:,:,:,:].cpu().numpy()*batch_masks.unsqueeze(1).cpu().numpy(),
-                                    batch_y[:,:,:,:,:].cpu().numpy(),
-                                    batch_masks.cpu().numpy()])))
-            else:  # return metrics
-                eval_res = {}
-                eval_res['train_loss'],eval_res['total_loss'],eval_res['mse'],eval_res['div'],eval_res['div_std'],eval_res['std'], eval_res['sum'] = self.criterion(pred_y, batch_y)
-                for k in eval_res.keys():
-                    eval_res[k] = eval_res[k].cpu().numpy().reshape(1)
-                results.append(eval_res)
+                    for k in eval_res.keys():
+                        eval_res[k] = eval_res[k].cpu().numpy().reshape(1)
+                    results.append(eval_res)
 
             prog_bar.update()
             if self.args.empty_cache:
                 torch.cuda.empty_cache()
 
-        # post gather tensors
+        # Combine results from all batches
         results_all = {}
-        for k in results[0].keys():
-            results_all[k] = np.concatenate([batch[k] for batch in results], axis=0)
-        # results_all['inputs'] are of shape (batch_size, 12, 1, 128, 128), set preds to be the average along the first dimension and duplicate it 12 times
-        #preds = results_all['inputs'].mean(axis=1).repeat(12, 1)
-        # set preds to zeros
-        #preds = torch.zeros_like(torch.tensor(results_all['preds']))
-        # make preds have an empty axis in 2nd dimension
-        #preds = torch.tensor(np.expand_dims(preds, axis=2))
-
-
-        #preds = torch.tensor(results_all['preds'])
-        #results['trues'] = results['trues'][:,0:1,4:5,70,65]
-        preds = torch.tensor(results_all['preds'])
-        # clip preds to be between -255 and 255
-        #preds = torch.clamp(preds, -255, 255)
-        trues = torch.tensor(results_all['trues'])
-        #losses_m = self.criterion_cpu(preds, trues)
-        masks = torch.tensor(results_all['masks'])
-
-        # create quantiles tensor of batch_sizex2 with static_ch.shape[0] as batch_size and 2 channels where the first is always 0.05 and the second is always 0.95
-        quantiles = torch.tensor(data_loader.dataset.quantiles, dtype=torch.float).repeat(masks.shape[0], 1)
         
-        pinball_loss, pinball_losses = self.val_criterion(preds[:,:,:], trues[:,:,:], masks[:,:,:], quantiles, train_run=False, loss_type='quantile')
-        mis_loss, mis_losses = self.val_criterion(preds[:,:,:], trues[:,:,:], masks[:,:,:], quantiles, train_run=False, loss_type='mis')
+        if gather_data:
+            results_all['inputs'] = torch.cat(all_inputs, dim=0)
+            results_all['preds'] = torch.cat(all_preds, dim=0)
+            results_all['trues'] = torch.cat(all_trues, dim=0)
+            results_all['masks'] = torch.cat(all_masks, dim=0)
+        else:
+            # Combine training metrics
+            for k in results[0].keys():
+                results_all[k] = np.concatenate([batch[k] for batch in results], axis=0)
 
-        middle_index = quantiles.shape[1] // 2
-        # compute the MSE of the total variation computed across the time dimension
-        total_variation_preds = torch.abs(preds[:,middle_index,1:,:,:,:] - preds[:,middle_index,:-1,:,:,:])
-        total_variation_trues = torch.abs(trues[:,1:,:,:,:] - trues[:,:-1,:,:,:])
-        # sum the total variation over the time dimension
-        total_variation_preds = total_variation_preds.sum(dim=1)
-        total_variation_trues = total_variation_trues.sum(dim=1)
-        mse_total_variation = MSE(total_variation_preds.cpu().numpy(), total_variation_trues.cpu().numpy())
-        mae = MAE(preds[:,middle_index,:,:,:].squeeze().cpu().numpy(), trues.squeeze().cpu().numpy())
-        mse = MSE(preds[:,middle_index,:,:,:].squeeze().cpu().numpy(), trues.squeeze().cpu().numpy())
+        # all_empirical_coverages is a list of dicts with same keys. Average the values for each key and store in a single dict
+        empirical_coverages_avg = {}
+        for key in all_empirical_coverages[0].keys():
+            empirical_coverages_avg[key] = np.mean([d[key] for d in all_empirical_coverages])
+        results_all['empirical_coverages'] = empirical_coverages_avg
+        # Add evaluation metrics
+        # Convert list of lists to numpy array and take mean along batch dimension
+        results_all["pinball_losses"] = torch.tensor(np.mean(all_pinball_losses, axis=0))
+        results_all["winkler_scores"] = torch.tensor(np.mean(all_mis_losses, axis=0))
+        results_all["mae"] = np.mean(all_maes)
+        results_all["mse"] = np.mean(all_mses)
+        results_all["mse_total_variation"] = np.mean(all_mse_tvs)
 
+        # Average coverages and MILs across batches
+        results_all["coverages"] = np.mean(all_coverages, axis=0)
+        results_all["mils"] = np.mean(all_mils, axis=0)
 
-        coverages = []
-        mils = []
-
-        empirical_coverages_dict = {}
-        
-        num_quantiles = len(data_loader.dataset.quantiles)
-        for i in range(num_quantiles // 2):
-            lo_idx = i
-            hi_idx = num_quantiles - 1 - i
-
-            # Calculate the alpha for this interval
-            # We take the mean because quantiles is a batch of identical rows
-            alpha = 1.0 - (quantiles[0, hi_idx] - quantiles[0, lo_idx]).item()
-                        
-            # TODO check trues.shape[1] is the appropriate time_step
-            coverage, mil = eval_quantiles(preds[:, lo_idx], preds[:, hi_idx], trues, masks, time_step=trues.shape[1])
-            coverages.append(coverage)
-            mils.append(mil)
-
-            closest_target_alpha = min(self.target_alphas, key=lambda k: abs(k - alpha))
-            empirical_coverages_dict[closest_target_alpha] = coverage.item()
-            
-            
-
-        results_all["pinball_loss"] = pinball_loss
-        results_all["mis_loss"] = mis_loss
-        results_all["pinball_losses"] = pinball_losses
-        results_all["winkler_scores"] = mis_losses
-        results_all["mae"] = mae
-        results_all["mse"] = mse
-        results_all["coverages"] = coverages
-        results_all["mils"] = mils
-        results_all["mse_total_variation"] = mse_total_variation
-        results_all["empirical_coverages"] = empirical_coverages_dict
+        # Calculate final pinball and MIS loss
+        results_all["pinball_loss"] = np.mean(single_pinball_loss)
+        results_all["mis_loss"] = np.mean(single_mis_loss)
 
         return results_all
 

@@ -454,7 +454,7 @@ class BaseExperiment(object):
             avg_coverage_error = 0.0 # Should not happen in MIS mode
 
         # results['mils'] is a list of tensors, convert them to floats and average
-        avg_mil = np.mean([m.item() for m in results['mils']]) if results['mils'] else 0.0
+        avg_mil = results['mils'].mean()#np.mean([m.item() for m in results['mils']]) if results['mils'] else 0.0
 
         # The final score to be minimized
         early_stop_score = avg_coverage_error + C_mil_weight * avg_mil
@@ -472,8 +472,11 @@ class BaseExperiment(object):
                 continue
             if name in ['winkler_scores', 'coverages', 'mils', 'pinball_losses']:
                 for idx, val in enumerate(value):
-                    logger.report_scalar(title='Training Report',
-                                         series=f"{name}_{idx}", value=val.cpu().numpy(), iteration=epoch)
+                    try:
+                        logger.report_scalar(title='Training Report',
+                                         series=f"{name}_{idx}", value=val, iteration=epoch)
+                    except:
+                        pdb.set_trace()
             else:
                 logger.report_scalar(title='Training Report',
                                      series=name, value=value.item(), iteration=epoch)
@@ -561,12 +564,13 @@ class BaseExperiment(object):
                 metric_list, spatial_norm = ['mse', 'rmse', 'mae'], True
             else:
                 metric_list, spatial_norm = ['mse', 'mae'], False
-            eval_res, eval_log = metric(results["preds"][:], results["trues"], self.vali_loader.dataset.mean, self.vali_loader.dataset.std,
-                                        metrics=metric_list, spatial_norm=spatial_norm)
+            # pdb.set_trace()
+            # eval_res, eval_log = metric(results["preds"][:], results["trues"], self.vali_loader.dataset.mean, self.vali_loader.dataset.std,
+            #                             metrics=metric_list, spatial_norm=spatial_norm)
 
-            print_log('val\t '+eval_log)
-            if has_nni:
-                nni.report_intermediate_result(eval_res['mse'].mean())
+            # print_log('val\t '+eval_log)
+            # if has_nni:
+            #     nni.report_intermediate_result(eval_res['mse'].mean())
 
         if self.method.loss_type == 'mis':
             return early_stop_score, empirical_coverages

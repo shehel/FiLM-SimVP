@@ -62,6 +62,12 @@ class PinballLoss():
             assert output.shape[0] == quantile.shape[0], "Quantile must match the batch size of output and target."
         except:
             pdb.set_trace()
+        
+
+        # make sure that target and output have 5 dimensions, otherwise add one in third position
+        if len(target.shape) == 4:
+            target = target.unsqueeze(2)
+            output = output.unsqueeze(2)
         loss = torch.zeros_like(target, dtype=torch.float)
         error = output - target
         error = error*mask

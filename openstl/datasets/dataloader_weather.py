@@ -8,7 +8,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 from openstl.datasets.utils import create_loader
-
+from clearml import Dataset as ClearMLS
+import pdb
 try:
     import xarray as xr
 except ImportError:
@@ -80,7 +81,7 @@ class WeatherBenchDataset(Dataset):
     def __init__(self, data_root, data_name, training_time,
                  idx_in, idx_out, step=1, level=1, data_split='5_625',
                  mean=None, std=None,
-                 transform_data=None, transform_labels=None, use_augment=False):
+                 transform_data=None, transform_labels=None, use_augment=False, test=False, quantiles=[0.05, 0.2, 0.5, 0.8, 0.95]):
         super().__init__()
         self.data_root = data_root
         self.data_name = data_name
@@ -94,8 +95,10 @@ class WeatherBenchDataset(Dataset):
         self.mean = mean
         self.std = std
         self.transform_data = transform_data
+        self.quantiles = np.array(quantiles)
         self.transform_labels = transform_labels
         self.use_augment = use_augment
+        self.extra_quantiles = []
         assert isinstance(level, (int, list))
 
         self.time = None
@@ -124,12 +127,28 @@ class WeatherBenchDataset(Dataset):
         self.valid_idx = np.array(
             range(-idx_in[0], self.data.shape[0]-idx_out[-1]-1))
 
+        self.static_ch = self.data.mean(axis=(0,1),keepdims=True)
+        # add a channel
+        self.static_ch = np.expand_dims(self.static_ch, axis=0)
+        self.test=test
+        self.quantiles = np.arange(0.05, 1, 0.1)
+        self.pixel_list = [(10, 10),
+            (5, 25),
+            (18, 13),
+            (11, 16),
+            (20, 24),
+            (30, 19),
+            (24, 7),
+            (18, 5),
+            (16, 20)]
+
+
     def _load_data_xarray(self, data_name, single_variant=True):
         """Loading full data with xarray"""
         if data_name != 'uv10':
             try:
-                dataset = xr.open_mfdataset(self.data_root+'/{}/{}*.nc'.format(
-                    data_map[data_name], data_map[data_name]), combine='by_coords')
+                dataset = xr.open_mfdataset(self.data_root+'/{}*.nc'.format(
+                    data_map[data_name]), combine='by_coords')
             except (AttributeError, ValueError):
                 assert False and 'Please install xarray and its dependency (e.g., netcdf4), ' \
                                     'pip install xarray==0.19.0,' \
@@ -157,8 +176,8 @@ class WeatherBenchDataset(Dataset):
             input_datasets = []
             for key in ['u10', 'v10']:
                 try:
-                    dataset = xr.open_mfdataset(self.data_root+'/{}/{}*.nc'.format(
-                        data_map[key], data_map[key]), combine='by_coords')
+                    dataset = xr.open_mfdataset(self.data_root+'/{}*.nc'.format(
+                        data_map[key]), combine='by_coords')
                 except (AttributeError, ValueError):
                     assert False and 'Please install xarray and its dependency (e.g., netcdf4), ' \
                                      'pip install xarray==0.19.0,' \
@@ -225,8 +244,68 @@ class WeatherBenchDataset(Dataset):
             seqs = self._augment_seq(torch.cat([data, labels], dim=0), crop_scale=0.96)
             data = seqs[:len_data, ...]
             labels = seqs[len_data:, ...]
-        return data, labels
+        if self.test:
+            low_quantile = 0.05
+            high_quantile = 0.95
+            quantiles = np.arange(0.05, 1, 0.1)
+        else:
+            #if self.extra_quantiles:
+            #    random_choices = [0.05, 0.20] + self.extra_quantiles
+            #else:
+            #random_choices = [0.05, 0.20]
+            low_quantile = random.choice(np.arange(0.05,0.5,0.1))
 
+            #high_quantile = random.choice([0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95])
+            high_quantile = 1 - low_quantile
+            #low_quantile = 0.05
+            #high_quantile = 0.95
+            m_quantile = 0.5
+        #m_quantile = np.repeat(m_quantile, 4*32*32).reshape(4,1,32,32)
+
+            quantiles = np.array([low_quantile, m_quantile, high_quantile])
+
+        return data, labels, self.static_ch[0], quantiles
+
+
+def train_collate_fn(batch):
+    dynamic_input_batch, target_batch, static_batch, quantiles_batch = zip(*batch)
+    dynamic_input_batch = np.stack(dynamic_input_batch, axis=0)
+    static_batch = np.stack(static_batch, axis=0)
+    quantiles_batch = np.stack(quantiles_batch, axis=0)
+    target_batch = np.stack(target_batch, axis=0)
+    dynamic_input_batch = torch.from_numpy(dynamic_input_batch).float()
+    target_batch = torch.from_numpy(target_batch).float()
+    static_batch = torch.from_numpy(static_batch).float()
+
+    ranges = [0,0,0.01,0.02,0.05,0.1]
+    ranges_l = [0.5,0.01,0.02,0.05,0.1,0.5]
+    # sample between 0 and 5
+    # do below only once out of 5 times
+    #if random.randint(0, 5) == 0:
+    rng = random.randint(0, 5)
+    # use torch equivalent of np.where((static_batch > ranges[rng]) & (static_batch < ranges[rng+1]), 1, 0)
+    #static_batch = torch.where((static_batch > ranges[rng]) & (static_batch < ranges_l[rng]), 1, 0)
+    #else:
+    static_batch = torch.ones_like(static_batch)
+    quantiles_batch = torch.from_numpy(quantiles_batch).float()
+
+    return dynamic_input_batch, target_batch, static_batch, quantiles_batch
+def test_collate_fn(batch):
+    dynamic_input_batch, target_batch, static_batch, quantiles_batch = zip(*batch)
+    dynamic_input_batch = np.stack(dynamic_input_batch, axis=0)
+    static_batch = np.stack(static_batch, axis=0)
+    quantiles_batch = np.stack(quantiles_batch, axis=0)
+    target_batch = np.stack(target_batch, axis=0)
+    dynamic_input_batch = torch.from_numpy(dynamic_input_batch).float()
+    target_batch = torch.from_numpy(target_batch).float()
+    static_batch = torch.from_numpy(static_batch).float()
+    # make static_batch ones in the shape of static_batch
+    static_batch = torch.ones_like(static_batch)
+    # sample between 0 and 5aa
+    # use torch equivalent of np.where((static_batch > ranges[rng]) & (static_batch < ranges[rng+1]), 1, 0)
+    quantiles_batch = torch.from_numpy(quantiles_batch).float()
+
+    return dynamic_input_batch, target_batch, static_batch, quantiles_batch
 
 def load_data(batch_size,
               val_batch_size,
@@ -245,7 +324,9 @@ def load_data(batch_size,
               **kwargs):
 
     assert data_split in ['5_625', '2_8125', '1_40625']
-    _dataroot = osp.join(data_root, f'weather_{data_split}deg')
+
+    _dataroot = ClearMLS.get(dataset_id="55ad0346ebc24aa79f818df2a11e312e").get_local_copy()
+    #_dataroot = osp.join(data_root, f'weather_{data_split}deg')
     weather_dataroot = _dataroot if osp.exists(_dataroot) else osp.join(data_root, 'weather')
 
     train_set = WeatherBenchDataset(data_root=weather_dataroot,
@@ -253,7 +334,7 @@ def load_data(batch_size,
                                     training_time=train_time,
                                     idx_in=idx_in,
                                     idx_out=idx_out,
-                                    step=step, level=level, use_augment=use_augment)
+                                    step=step, level=level, use_augment=use_augment, test=False)
     vali_set = WeatherBenchDataset(weather_dataroot,
                                     data_name=data_name, data_split=data_split,
                                     training_time=val_time,
@@ -261,7 +342,7 @@ def load_data(batch_size,
                                     idx_out=idx_out,
                                     step=step, level=level, use_augment=False,
                                     mean=train_set.mean,
-                                    std=train_set.std)
+                                    std=train_set.std, test=True)
     test_set = WeatherBenchDataset(weather_dataroot,
                                     data_name, data_split=data_split,
                                     training_time=test_time,
@@ -269,26 +350,26 @@ def load_data(batch_size,
                                     idx_out=idx_out,
                                     step=step, level=level, use_augment=False,
                                     mean=train_set.mean,
-                                    std=train_set.std)
+                                    std=train_set.std, test=True)
 
     dataloader_train = create_loader(train_set,
                                      batch_size=batch_size,
                                      shuffle=True, is_training=True,
                                      pin_memory=True, drop_last=True,
                                      num_workers=num_workers,
-                                     distributed=distributed, use_prefetcher=use_prefetcher)
-    dataloader_vali = create_loader(test_set, # validation_set,
+                                     distributed=distributed, use_prefetcher=use_prefetcher, collate_fn=test_collate_fn)
+    dataloader_vali = create_loader(vali_set, # validation_set,
                                     batch_size=val_batch_size,
                                     shuffle=False, is_training=False,
                                     pin_memory=True, drop_last=drop_last,
                                     num_workers=num_workers,
-                                    distributed=distributed, use_prefetcher=use_prefetcher)
+                                    distributed=distributed, use_prefetcher=use_prefetcher, collate_fn=test_collate_fn)
     dataloader_test = create_loader(test_set,
                                     batch_size=val_batch_size,
                                     shuffle=False, is_training=False,
                                     pin_memory=True, drop_last=drop_last,
                                     num_workers=num_workers,
-                                    distributed=distributed, use_prefetcher=use_prefetcher)
+                                    distributed=distributed, use_prefetcher=use_prefetcher, collate_fn=test_collate_fn)
 
     return dataloader_train, dataloader_vali, dataloader_test
 

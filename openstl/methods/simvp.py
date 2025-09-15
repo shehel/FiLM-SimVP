@@ -37,7 +37,7 @@ class SimVP(Base_method):
         
         self.criterion = IntervalScores(quantile_weights=[1,1,1], initial_mis_weights=initial_mis_weights)
         self.val_criterion = IntervalScores(quantile_weights=[1]*3, initial_mis_weights=initial_mis_weights)
-        self.loss_type = 'mis'
+        self.loss_type = 'quantile'
         
         
     def _build_model(self, args):
